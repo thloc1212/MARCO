@@ -6,3 +6,10 @@ __pycache__
 output
 data
 pretrain
+*.env
+*.pth
+*.pt
+.venv*
+*.log
+.ruff_cache/
+secrets/
