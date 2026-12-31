@@ -13,7 +13,9 @@ import zipfile
 
 HOME = Path(os.environ.get("SC_HOME", "/marimo/marco"))
 ROOT = Path(__file__).resolve().parents[1]
-RUN_ID = "e0-e4-01"
+RUN_ID = os.environ.get("SC_RUN_ID", "e0-e4-01")
+if RUN_ID not in ("e0-e4-01", "fields-joint-01"):
+    raise ValueError("Unknown SPair experiment")
 RUN = HOME / "runs" / "spair" / RUN_ID
 LOG = HOME / "logs" / "spair" / (RUN_ID + ".log")
 REMOTE = "kltnbackup:KLTNRUNS/marco"
@@ -53,6 +55,15 @@ ASSETS = {
         "0b8b82f85de91b424aded121c7e1dcc2b7bc6d0adeea651bf73a13307fad8c73",
     ),
 }
+
+
+if RUN_ID == "fields-joint-01":
+    # Training starts from DINO only. Exclude every correspondence checkpoint.
+    ASSETS = {
+        k: v
+        for k, v in ASSETS.items()
+        if k in ("spair.tar.gz", "spair-u.zip", "dinov2.zip", "dinov2_vitl14_reg4.pth")
+    }
 
 
 def digest(path):
@@ -142,15 +153,16 @@ def snapshot(final=False):
 
 def extract():
     # Only called after SHA verification. The output is private to this project.
-    ready = DATA / "extracted.json"
+    train = RUN_ID == "fields-joint-01"
+    ready = DATA / ("extracted-train.json" if train else "extracted.json")
     if ready.exists() and json.loads(ready.read_text()) == {
         k: v[1] for k, v in ASSETS.items()
     }:
         return
-    print("Extracting test, validation and pinned source packages")
+    print("Extracting SPair splits and pinned source packages", RUN_ID)
     with tarfile.open(FILES / "spair.tar.gz", "r|gz") as archive:
         for m in archive:
-            if not m.isfile() or "/PairAnnotation/trn/" in m.name:
+            if not m.isfile() or (not train and "/PairAnnotation/trn/" in m.name):
                 continue
             if not m.name.startswith("SPair-71k/") or ".." in Path(m.name).parts:
                 raise ValueError(m.name)
@@ -159,6 +171,8 @@ def extract():
             with archive.extractfile(m) as src, dest.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
     for name in ["spair-u.zip", "dinov2.zip", "diy.zip"]:
+        if name not in ASSETS:
+            continue
         with zipfile.ZipFile(FILES / name) as z:
             for entry in z.namelist():
                 if entry.endswith("/") or not (
@@ -175,6 +189,11 @@ def extract():
     ]:
         if len(list((DATA / folder).glob("*.json"))) != count:
             raise RuntimeError(folder)
+    if (
+        train
+        and len(list((DATA / "SPair-71k/PairAnnotation/trn").glob("*.json"))) != 53340
+    ):
+        raise RuntimeError("Incomplete SPair training annotations")
     write(ready, {k: v[1] for k, v in ASSETS.items()})
 
 

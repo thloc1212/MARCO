@@ -75,6 +75,8 @@ def model_step(kind, device):
 
 @torch.inference_mode()
 def main():
+    if store.RUN_ID != "e0-e4-01":
+        raise RuntimeError("Wrong audit run ID")
     if not torch.cuda.is_available():
         raise RuntimeError("A CUDA GPU is required")
     random.seed(17)

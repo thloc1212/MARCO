@@ -31,7 +31,7 @@ def follow(command, log, *, tail_only=False):
             with log.open("ab") as output:
                 output.write(
                     time.strftime(
-                        "\n--- MARCO audit %Y-%m-%d %H:%M:%S UTC ---\n", time.gmtime()
+                        "\n--- MARCO %Y-%m-%d %H:%M:%S UTC ---\n", time.gmtime()
                     ).encode()
                 )
                 output.flush()
@@ -78,7 +78,11 @@ def follow(command, log, *, tail_only=False):
 
 if __name__ == "__main__":
     action, ds, name = sys.argv[1:]
-    if (ds, name) != ("spair", "e0-e4-01") or action not in ("tail", "all"):
+    if (
+        ds != "spair"
+        or name not in ("e0-e4-01", "fields-joint-01")
+        or action not in ("tail", "all")
+    ):
         raise SystemExit(2)
     log = Path(os.environ["SC_HOME"]) / "logs" / ds / (name + ".log")
     try:

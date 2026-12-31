@@ -17,7 +17,7 @@ if __name__ == "__main__" and len(sys.argv) > 1:
     cmd = [
         "bash",
         "-c",
-        "echo start; sleep 3; echo finish"
+        "echo start; for i in {1..600}; do [[ -e release ]] && break; sleep 0.05; done; echo finish"
         if sys.argv[1] != "failure"
         else "echo error >&2; exit 19",
     ]
@@ -43,15 +43,21 @@ def test_launch():
 
         assert run("tail").wait(timeout=5) != 0 and not path.exists()
         proc = run("all")
-        for _ in range(100):
+        for _ in range(400):
             if path.exists() and "start" in path.read_text():
                 break
+            if proc.poll() is not None:
+                raise AssertionError(proc.communicate()[0])
             time.sleep(0.03)
         assert "start" in path.read_text()
         os.killpg(proc.pid, signal.SIGINT)
         assert proc.wait(timeout=6) == 130
         second = run("all")
-        text = second.communicate(timeout=8)[0]
+        # Release the simulated worker only after the second viewer has attached.
+        text = second.stdout.readline() + second.stdout.readline()
+        (Path(home) / "release").touch()
+        text += second.stdout.read()
+        second.wait(timeout=10)
         assert (
             "already running" in text
             and "finish" in text

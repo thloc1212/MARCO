@@ -85,14 +85,19 @@ def backbone(large, device):
     return net.eval().to(device)
 
 
+def fresh_marco(device):
+    """Initialize only the general-purpose DINOv2 weights, never a SPair model."""
+    cfg = OmegaConf.load(ROOT / "configs/model/marco.yaml")
+    dino = backbone(True, device)
+    inject_adapters(
+        dino, range(*cfg.adaptformer_stages), dino.embed_dim, cfg.channel_factor
+    )
+    return MARCO(dino, dino.embed_dim, cfg).to(device)
+
+
 def load_model(kind, device):
     if kind == "marco":
-        cfg = OmegaConf.load(ROOT / "configs/model/marco.yaml")
-        dino = backbone(True, device)
-        inject_adapters(
-            dino, range(*cfg.adaptformer_stages), dino.embed_dim, cfg.channel_factor
-        )
-        model = MARCO(dino, dino.embed_dim, cfg)
+        model = fresh_marco(device)
         ckpt = torch.load(
             FILES / "marco_spair.pth", map_location="cpu", weights_only=True
         )
@@ -156,6 +161,12 @@ class Features:
         x = TF.normalize(
             TF.to_tensor(img), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
         )[None].to(self.device)
+        if self.kind == "fields":
+            feat = self.model.encode(x)
+            if not all(torch.isfinite(t).all() for t in feat):
+                raise ArithmeticError("Invalid field features")
+            self.cache[key] = feat
+            return feat
         if self.kind == "marco":
             m = self.model
             feat = m.upscale(m.dino.get_intermediate_layers(x, n=1, reshape=True)[0])[0]
@@ -196,6 +207,12 @@ def predict(features, row, points):
         return diy_predict(a, b, points, row)
     model = features.model
     size = (features.size,) * 2
+    if features.kind == "fields":
+        joint, visual = model.score(a, b, points[None].to(a[0].device), features.size)
+        output = model.marco.predict_from_logits(torch.cat((joint, visual)), size).cpu()
+        if not torch.isfinite(output).all():
+            raise ArithmeticError("Non-finite field prediction")
+        return output[0], output[1]
     desc = model.sample_descriptors(a[None], points[None].to(a.device), size)
     logits = torch.bmm(desc, b.flatten(1)[None]).reshape(1, len(points), *b.shape[-2:])
     return model.predict_from_logits(logits, size)[0].cpu()
@@ -206,6 +223,8 @@ def evaluate_pair(features, spec):
     src = coords(row, "src", SIZE)
     query = torch.cat((src, coords(u, "src", SIZE))) if u else src
     pred = predict(features, row, query)
+    if features.kind == "fields":
+        pred, visual = pred
     if not torch.isfinite(pred).all():
         raise ArithmeticError(spec[0])
     result = {
@@ -227,6 +246,12 @@ def evaluate_pair(features, spec):
         err = delta.norm(dim=-1) / side_len(row, "trg", SIZE)
         result[part] = err.tolist()
         result[part + "_pred_xy"] = output.tolist()
+        if features.kind == "fields":
+            v = visual[: len(src)] if part == "old" else visual[len(src) :]
+            result[part + "_visual"] = (
+                (v - gt).norm(dim=-1) / side_len(row, "trg", SIZE)
+            ).tolist()
+            result[part + "_visual_pred_xy"] = v.tolist()
         if features.kind == "diy":
             # Also report PCK in original (aspect-preserving) geometry.
             delta = delta / scale(row, "trg", SIZE)
