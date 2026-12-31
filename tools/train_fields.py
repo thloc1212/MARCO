@@ -1,9 +1,9 @@
 """Joint training from a fresh MARCO task model and validation-selected evaluation."""
 
 import gc
+import hashlib
 import json
 import math
-import random
 import sys
 import time
 
@@ -11,6 +11,7 @@ import torch
 
 from models.fields import JointFields
 from util.ema import get_ema_momentum
+from util.losses import WarmupCosineSchedule
 
 from . import storage as store
 from .experiment import (
@@ -24,7 +25,7 @@ from .experiment import (
     records,
     side_len,
 )
-from .field_data import precache, read_train, tiles
+from .field_data import plan, precache, read_train
 from .field_loss import LOG_KEYS, train_batch
 from .field_state import Backups, resume, save_history, save_weights
 from .field_teacher import OnlineTeacher, train_masks
@@ -42,80 +43,151 @@ E0 = {
 EPOCHS = 8
 TRAIN_SIZE = 630
 SEED = 17
-BRANCH = {"fields": 8, "grid": 28, "iterations": 32}
+BRANCH = {"fields": 8, "grid": 28, "iterations": None}
+RUN_ID = "fields-paired-02"
+BATCH = 12
 FIELD_LR = 3e-4
 VISUAL_LR = 1e-4
 
 
 def make_optimizer(model):
-    base = [p for p in model.marco.parameters() if p.requires_grad]
-    return torch.optim.AdamW(
-        [
-            {"params": base, "lr": VISUAL_LR},
-            {"params": model.fields.parameters(), "lr": FIELD_LR},
-            {"params": [model.strength], "lr": 1e-3, "weight_decay": 0.0},
-        ],
-        weight_decay=0.0,
+    groups = [
+        {
+            "name": "visual",
+            "params": [p for p in model.marco.parameters() if p.requires_grad],
+            "lr": VISUAL_LR,
+        }
+    ]
+    if model.fields is not None:
+        groups.extend(
+            [
+                {
+                    "name": "fields",
+                    "params": list(model.fields.parameters()),
+                    "lr": FIELD_LR,
+                },
+                {"name": "strength", "params": [model.strength], "lr": 1e-3},
+            ]
+        )
+    actual = [id(p) for group in groups for p in group["params"]]
+    intended = {
+        id(p)
+        for k, p in model.named_parameters()
+        if ".adapter." in k
+        or k.startswith(("marco.upscale.", "fields."))
+        or k == "strength"
+    }
+    trainable = {id(p) for p in model.parameters() if p.requires_grad}
+    if set(actual) != intended or intended != trainable or len(actual) != len(intended):
+        raise ValueError("Frozen, missing or repeated task parameters")
+    return torch.optim.AdamW(groups, weight_decay=0.0)
+
+
+def fingerprint(model):
+    result = hashlib.sha256()
+    for name, value in model.marco.named_parameters():
+        if value.requires_grad:
+            result.update(name.encode())
+            result.update(value.detach().cpu().numpy().tobytes())
+    return result.hexdigest()
+
+
+def verify_changes(model, before, steps, *, require_all=True):
+    after = model.trainable_state()
+    changes = {name: float((after[name] - p).norm()) for name, p in before.items()}
+    same = [k for k, v in changes.items() if not v]
+    if not all(map(math.isfinite, changes.values())) or (
+        steps >= 5 and require_all and same
+    ):
+        raise RuntimeError(
+            f"Nonfinite or unchanged task parameters after {steps} steps: {same}"
+        )
+    print(
+        f"Optimizer audit after {steps} steps: {len(changes) - len(same)}/{len(changes)} tensors changed"
     )
+    return changes
 
 
-def schedule(opt, progress):
-    t = max(0.0, min(1.0, (progress - 0.05) / 0.95))
-    factor = min(1.0, progress / 0.05) * (0.1 + 0.9 * (1 + math.cos(math.pi * t)) / 2)
-    for group, lr in zip(opt.param_groups, [VISUAL_LR, FIELD_LR, 1e-3], strict=True):
-        group["lr"] = lr * factor
-    return 1.0 + 2.5 * (1 + math.cos(math.pi * t)) / 2
-
-
-def train_epoch(model, opt, teacher, data, epoch, width, amp):
-    keys, links, rgb, cache, masks = data
-    batches = tiles(keys, links, width, SEED + epoch)
+def train_epoch(model, opt, teacher, data, epoch, amp):
+    links, rgb, cache, masks = data
+    batches = plan(links, epoch, EPOCHS, SEED, BATCH)
     torch.manual_seed(SEED + epoch)
-    rng = random.Random(37 * SEED + epoch)
+    # Match configs/train/train.yaml. These are step counts, independent of epoch count.
+    offset = (epoch - 1) * len(batches)
+    smoothing = WarmupCosineSchedule(1000, 3.5, 3.5, 12000, 1.0, offset)
     model.train()
     started = time.monotonic()
     totals = None
-    seen = 0
+    seen = attempted = kept = 0
+    initial = model.trainable_state()
+    grad_totals = {
+        g["name"]: torch.zeros((), device=cache.device) for g in opt.param_groups
+    }
     print(
         f"Train epoch {epoch}/{EPOCHS}: {len(links)} directed pairs, {len(batches)} optimizer steps"
     )
-    for step, batch in enumerate(batches, 1):
-        sigma = schedule(opt, ((epoch - 1) + step / len(batches)) / EPOCHS)
+    sampler = torch.Generator(device=cache.device)
+    for step, (batch, candidates) in enumerate(batches, 1):
+        sigma = smoothing.step()
         opt.zero_grad(set_to_none=True)
-        # One uniform ordered pair per tile for the expensive Delaunay flow.
-        # All real links in the tile still contribute to both supervised terms.
-        pair = rng.choice(batch)
-        points = teacher.targets(pair, cache, masks, amp)
-        loss, values = train_batch(
-            model, batch, rgb, cache, amp, sigma, mined=(pair, points)
-        )
+        mined = []
+        for j, pair in enumerate(batch[:candidates]):
+            attempted += 1
+            # Field augmentations and earlier mining successes cannot change this sample's RNG.
+            sampler.manual_seed(SEED + (offset + step) * BATCH + j)
+            points = teacher.targets(pair, cache, masks, amp, sampler)
+            if points is not None:
+                kept += 1
+                mined.append((pair, points))
+        loss, values = train_batch(model, batch, rgb, cache, amp, sigma, mined=mined)
         loss.backward()
-        norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), 0.1, error_if_nonfinite=True
-        )
-        if step == 1 and (not torch.isfinite(values).all() or norm.item() == 0):
-            raise FloatingPointError("First joint batch has invalid loss or gradients")
+        if step == 1:
+            missing = [
+                k
+                for k, p in model.named_parameters()
+                if p.requires_grad != (p.grad is not None)
+            ]
+            if missing or not torch.isfinite(values).all():
+                raise FloatingPointError(
+                    f"Invalid first batch or disconnected parameters: {missing}"
+                )
+        for group in opt.param_groups:
+            # A large auxiliary gradient should never consume MARCO's clipping budget.
+            norm = torch.nn.utils.clip_grad_norm_(
+                group["params"], 0.1, error_if_nonfinite=True
+            )
+            grad_totals[group["name"]] += norm.detach()
         opt.step()
-        teacher.step(
-            get_ema_momentum((epoch - 1) * len(batches) + step - 1, 5 * len(batches))
-        )
+        teacher.step(get_ema_momentum(offset + step - 1, 5 * len(batches)))
+        if step == min(5, len(batches)):
+            changes = verify_changes(model, initial, step, require_all=epoch == 1)
+            del initial
         totals = values if totals is None else totals + values
         seen += len(batch)
         if step == 1 or step % 50 == 0 or step == len(batches):
             report = dict(zip(LOG_KEYS, (totals / step).tolist(), strict=True))
+            if model.fields is None:
+                report = {
+                    k: report[k]
+                    for k in ("loss", "visual_ce", "dense_l2", "dense_points")
+                }
             if not all(map(math.isfinite, report.values())):
                 raise FloatingPointError("Non-finite losses")
             eta = (time.monotonic() - started) * (len(batches) - step) / step / 60
             if step == 1:
                 print("First real training step passed (counted once).")
+                if cache.is_cuda:
+                    print(
+                        f"GPU peak allocated {torch.cuda.max_memory_allocated(cache.device) / 2**30:.2f} GiB"
+                    )
             print(
                 f"epoch {epoch}/{EPOCHS} step {step}/{len(batches)} pairs {seen} "
                 + " ".join(f"{k}={v:.5f}" for k, v in report.items())
-                + f" ETA {eta:.1f} min"
+                + f" sigma={sigma:.3f} dense_pairs={kept}/{attempted} ETA {eta:.1f} min"
             )
-    if seen != len(links):
+    if seen != len(links) or attempted != len(range(epoch - 1, len(links), EPOCHS)):
         raise ValueError("Training pairs missing")
-    if report["dense_points"] == 0:
+    if attempted and not kept:
         raise ValueError(
             "No valid dense matches in the entire epoch. Check training masks."
         )
@@ -123,15 +195,28 @@ def train_epoch(model, opt, teacher, data, epoch, width, amp):
         report,
         steps=len(batches),
         pairs=seen,
+        dense_attempts=attempted,
+        dense_kept=kept,
+        sigma_end=sigma,
+        update_l2=changes,
+        mean_grad_before_clip={k: float(v / step) for k, v in grad_totals.items()},
         seconds=round(time.monotonic() - started, 2),
     )
+
+
+def features(model, device, limit):
+    if model.fields is None:
+        return Features("marco", model.marco, device, SIZE, limit)
+    return Features("fields", model, device, SIZE, limit)
 
 
 @torch.inference_mode()
 def validate(model, device, limit):
     model.eval()
-    feats = Features("fields", model, device, SIZE, limit)
-    results = [[], []]
+    feats = features(model, device, limit)
+    results = (
+        {"control": []} if model.fields is None else {"joint": [], "visual_only": []}
+    )
     cases = pairs("val")
     print(f"Validation: {len(cases)} SPair val pairs, {SIZE}px")
     for i, spec in enumerate(cases, 1):
@@ -139,47 +224,46 @@ def validate(model, device, limit):
         pred = predict(feats, r, coords(r, "src", SIZE))
         target = coords(r, "trg", SIZE)
         scale = side_len(r, "trg", SIZE)
-        for seq, xy in zip(results, pred, strict=True):
+        if model.fields is None:
+            pred = (pred,)
+        for seq, xy in zip(results.values(), pred, strict=True):
             seq.append(((xy - target).norm(dim=1) / scale).tolist())
         if i % 1000 == 0:
             print("val", i, "/", len(cases))
-    return {"joint": pck(results[0]), "visual_only": pck(results[1])}
+    return {k: pck(seq) for k, seq in results.items()}
 
 
-def fit(model, device, cfg, limit):
+def fit(model, device, cfg, limit, folder):
+    arm = folder.name
     opt = make_optimizer(model)
     teacher = OnlineTeacher(model)
-    history, best = resume(model, opt, teacher, cfg["git"])
+    history, best = resume(folder, model, opt, teacher, cfg["git"])
     if len(history) < EPOCHS:
         print("Loading train annotations and caching frozen DINO blocks")
         keys, links = read_train()
         masks = train_masks(keys, TRAIN_SIZE, device)
-        rgb, cache = precache(model, keys, TRAIN_SIZE, device, cfg["bf16"], cfg["tile"])
-        with Backups() as uploader:
+        rgb, cache = precache(model, keys, TRAIN_SIZE, device, cfg["bf16"], 4)
+        with Backups(folder) as uploader:
             for epoch in range(len(history) + 1, EPOCHS + 1):
                 stats = train_epoch(
-                    model,
-                    opt,
-                    teacher,
-                    (keys, links, rgb, cache, masks),
-                    epoch,
-                    cfg["tile"],
-                    cfg["bf16"],
+                    model, opt, teacher, (links, rgb, cache, masks), epoch, cfg["bf16"]
                 )
                 val = validate(model, device, limit)
                 history.append(dict(epoch=epoch, train=stats, validation=val))
                 current = model.trainable_state()
-                score = val["joint"]["PCK@0.05"]
+                score = val[arm]["PCK@0.05"]
                 if best is None or score > best["score"]:
                     best = dict(
                         epoch=epoch,
                         score=score,
                         weights=current,
                         git=cfg["git"],
-                        branch=BRANCH,
+                        arm=arm,
+                        branch=dict(BRANCH, use_fields=model.fields is not None),
                     )
-                    save_weights("best.pt", best)
+                    save_weights(folder, "best.pt", best)
                 save_weights(
+                    folder,
                     "latest.pt",
                     dict(
                         current=current,
@@ -188,11 +272,12 @@ def fit(model, device, cfg, limit):
                         optimizer=opt.state_dict(),
                         history=history,
                         git=cfg["git"],
+                        arm=arm,
                     ),
                 )
-                save_history(history, best)
+                save_history(folder, history, best)
                 print(
-                    f"Epoch {epoch}: val {val}, best epoch {best['epoch']} @.05 {best['score']:.4f}"
+                    f"{arm} epoch {epoch}: val {val}, best epoch {best['epoch']} @.05 {best['score']:.4f}"
                 )
                 uploader.submit(epoch)
     model.restore_trainable(best["weights"])
@@ -236,84 +321,179 @@ def report(rows, visual):
 
 
 @torch.inference_mode()
-def evaluate(model, device, limit, best_epoch, score):
-    print("Test best epoch", best_epoch, "SPair-71k and SPair-U at", SIZE)
+def evaluate(model, device, limit, best_epoch, score, folder):
+    arm = folder.name
+    print("Test", arm, "best epoch", best_epoch, "SPair-71k and SPair-U at", SIZE)
 
     def factory():
-        feats = Features("fields", model, device, SIZE, limit)
+        feats = features(model, device, limit)
         return lambda spec: evaluate_pair(feats, spec)
 
     rows = run_phase(
-        store.RUN / "shards" / "test",
-        pairs("test"),
-        1024,
-        factory,
-        "Joint + visual-only",
-        store.snapshot,
+        folder / "shards" / "test", pairs("test"), 1024, factory, arm, store.snapshot
     )
-    joint_detail, joint = report(rows, False)
-    visual_detail, visual = report(rows, True)
+    detail, result = report(rows, False)
+    summary = {
+        "best_epoch": best_epoch,
+        "best_validation_PCK@0.05": score,
+        "scores": result,
+    }
+    store.write(folder / "metrics.json", detail)
+    if model.fields is not None:
+        detail, off = report(rows, True)
+        store.write(folder / "visual_only.json", detail)
+        summary["visual_only_same_weights"] = off
+        summary["joint_minus_visual_pp"] = difference(result, off)
+    print(arm, json.dumps(summary, indent=2))
+    return summary
+
+
+def difference(a, b):
+    return {k: delta(a[k], b[k]) for k in a}
+
+
+def run_arm(arm, device, cfg, limit):
+    folder = store.RUN / arm
+    folder.mkdir(parents=True, exist_ok=True)
+    marker = folder / "complete.json"
+    if marker.exists():
+        completed = json.loads(marker.read_text())
+        if completed["git"] != cfg["git"] or completed["arm"] != arm:
+            raise ValueError("Wrong completed arm")
+        for path, digest in completed["files"].items():
+            if store.digest(folder / path) != digest:
+                raise ValueError(f"Incomplete arm {arm} {path}")
+        print("Skipping verified arm", arm)
+        return json.loads((folder / "summary.json").read_text())
+    torch.manual_seed(SEED)
+    model = JointFields(fresh_marco(device), use_fields=arm == "joint", **BRANCH).to(
+        device
+    )
+    init = fingerprint(model)
+    print(
+        arm,
+        "initial visual SHA-256",
+        init,
+        "trainable",
+        sum(p.numel() for p in model.parameters() if p.requires_grad),
+    )
+    if arm == "control":
+        reference = json.loads((store.RUN / "joint" / "summary.json").read_text())
+        if init != reference["initial_visual_sha256"]:
+            raise ValueError("Initial visual parameters differ from the joint run")
+    if (
+        model.cut != 15
+        or len(model.marco.dino.blocks) != 24
+        or len(model.marco.upscale) != 2
+    ):
+        raise ValueError("Unexpected MARCO backbone or upsampling configuration")
+    expected = 17882624 + (246201 if arm == "joint" else 0)
+    if sum(p.numel() for p in model.parameters() if p.requires_grad) != expected:
+        raise ValueError("Unexpected number of trainable MARCO parameters")
+    epoch, score = fit(model, device, cfg, limit, folder)
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    summary = evaluate(model, device, limit, epoch, score, folder)
+    summary["initial_visual_sha256"] = init
+    store.write(folder / "summary.json", summary)
+    store.snapshot()
+    store.write(
+        marker,
+        {
+            "git": cfg["git"],
+            "arm": arm,
+            "files": {
+                str(p.relative_to(folder)): store.digest(p)
+                for p in folder.rglob("*")
+                if p.is_file() and p.suffix != ".part"
+            },
+        },
+    )
+    store.snapshot()
+    return summary
+
+
+def paired(device, cfg, limit):
+    # No weight sharing across arms. Test results never influence the second fit.
+    joint = run_arm("joint", device, cfg, limit)
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    control = run_arm("control", device, cfg, limit)
+    if joint["initial_visual_sha256"] != control["initial_visual_sha256"]:
+        raise ValueError("Different initializations")
     baseline = {
         name: dict(zip(["PCK@0.01", "PCK@0.05", "PCK@0.10"], vals, strict=True))
         for name, vals in E0.items()
     }
     summary = {
-        "best_epoch": best_epoch,
-        "best_validation_PCK@0.05": score,
         "joint": joint,
-        "visual_only_same_weights": visual,
+        "control": control,
         "e0_e4_01": baseline,
-        "joint_minus_E0_pp": {k: delta(joint[k], baseline[k]) for k in joint},
-        "joint_minus_visual_pp": {k: delta(joint[k], visual[k]) for k in joint},
+        "joint_minus_control_pp": difference(joint["scores"], control["scores"]),
+        "visual_only_minus_control_pp": difference(
+            joint["visual_only_same_weights"], control["scores"]
+        ),
+        "joint_minus_E0_pp": difference(joint["scores"], baseline),
+        "control_minus_E0_pp": difference(control["scores"], baseline),
     }
-    store.write(store.RUN / "joint.json", joint_detail)
-    store.write(store.RUN / "visual_only.json", visual_detail)
     store.write(store.RUN / "summary.json", summary)
     print(json.dumps(summary, indent=2))
     store.snapshot(final=True)
 
 
 def main():
-    if store.RUN_ID != "fields-joint-01":
-        raise RuntimeError("Specify the fields-joint-01 run through tools/molab.sh")
+    if store.RUN_ID != RUN_ID:
+        raise RuntimeError(f"Specify {RUN_ID} through tools/molab.sh")
     store.check_run()
     if (store.RUN / "DONE.json").exists():
         return
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA required")
     device = torch.device("cuda:0")
-    torch.manual_seed(SEED)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     mem = torch.cuda.get_device_properties(device).total_memory / 2**30
     amp = torch.cuda.is_bf16_supported()
     cfg = {
         "git": store.git_sha(),
-        "run": store.RUN_ID,
+        "run": RUN_ID,
         "seed": SEED,
         "assets": store.ASSETS,
-        "initialization": "Pretrained DINOv2 only. Fresh adapters, upsampler and fields.",
-        "teacher": "Online EMA of student visual parameters. One pair per tile, up to 300 targets.",
+        "arms": ["joint", "control"],
+        "initialization": "Independent fresh task models, identical initial visual weights. DINOv2 pretrained.",
+        "teacher": "Independent EMA, one flow attempt per directed pair across training, at most 300 matches.",
         "branch": BRANCH,
+        "solver": "block elimination",
         "epochs": EPOCHS,
         "train_size": TRAIN_SIZE,
         "eval_size": SIZE,
-        "tile": 4 if mem >= 48 else 3,
+        "batch_pairs": BATCH,
         "bf16": amp,
         "visual_lr": VISUAL_LR,
         "field_lr": FIELD_LR,
-        "selection": "val PCK@0.05",
+        "strength_lr": 1e-3,
+        "sigma": [3.5, 1.0],
+        "sigma_warmup_steps": 1000,
+        "sigma_decay_end": 12000,
+        "gradient_clip_per_group": 0.1,
+        "joint_weights": {
+            "direct": 0.5,
+            "fused": 0.5,
+            "field": 0.25,
+            "appearance": 4,
+            "geometry": 4,
+            "spread": 0.4,
+        },
+        "selection": "val PCK@0.05 per arm",
         "train": "SPair-71k/trn",
         "validation": "SPair-71k/val",
         "test": ["SPair-71k/test", "SPair-U"],
     }
     meta = store.RUN / "config.json"
     if meta.exists():
-        saved = json.loads(meta.read_text())
-        if saved["bf16"] != amp or (saved["tile"] > 3 and mem < 48):
-            raise RuntimeError("Resume with a compatible GPU")
-        cfg["tile"] = saved["tile"]
-        if json.loads(json.dumps(cfg)) != saved:
+        if json.loads(json.dumps(cfg)) != json.loads(meta.read_text()):
             raise ValueError("A different configuration owns this run")
     else:
         store.write(meta, cfg)
@@ -325,31 +505,22 @@ def main():
             python=sys.version,
             gpu=torch.cuda.get_device_name(device),
             memory_gib=round(mem, 1),
+            requirements=(store.ROOT / "tools/requirements.txt")
+            .read_text()
+            .splitlines(),
         ),
     )
     store.snapshot()
     print(
-        "Single-stage joint training from fresh task weights (DINOv2 only)",
-        cfg["run"],
-        "epochs",
+        RUN_ID,
+        "two independent one-stage fits (joint, control), epochs per arm",
         EPOCHS,
         "BF16",
         amp,
-        "tile",
-        cfg["tile"],
+        "batch",
+        BATCH,
     )
-    model = JointFields(fresh_marco(device), **BRANCH).to(device)
-    print(
-        "Trainable",
-        sum(p.numel() for p in model.parameters() if p.requires_grad),
-        "new",
-        1 + sum(p.numel() for p in model.fields.parameters()),
-    )
-    limit = 36 if mem >= 48 else 10
-    best_epoch, score = fit(model, device, cfg, limit)
-    gc.collect()
-    torch.cuda.empty_cache()
-    evaluate(model, device, limit, best_epoch, score)
+    paired(device, cfg, 36 if mem >= 48 else 10)
 
 
 if __name__ == "__main__":

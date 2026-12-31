@@ -1,5 +1,7 @@
 # MARCO with intrinsic positional fields
 
+These historical instructions apply to commit `a4b32802a14bc57363d7d1cbae8df77b857ce2b5`. See [the paired training protocol](paired.md) for the current launcher.
+
 `fields-joint-01` jointly trains all correspondence parameters from their initial values on SPair-71k. Only the general-purpose DINOv2 ViT-L/14 register backbone uses pretrained weights. The run manifest excludes all SPair checkpoints. The adapters, upsampler, field network and score strength start fresh in one optimizer at step one. The dataset and backbone archives are shared with [E0–E4](molab.md). Results are separate.
 
 ## Launch and recover

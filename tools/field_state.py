@@ -11,16 +11,16 @@ import torch
 from . import storage as store
 
 
-def save_weights(name, state):
-    dest = store.RUN / name
+def save_weights(folder, name, state):
+    dest = folder / name
     tmp = dest.with_suffix(".part")
     torch.save(state, tmp)
     tmp.replace(dest)
 
 
-def save_history(history, best):
+def save_history(folder, history, best):
     store.write(
-        store.RUN / "history.json",
+        folder / "history.json",
         {
             "selection": "maximum validation pair PCK@0.05",
             "best_epoch": best["epoch"],
@@ -31,7 +31,8 @@ def save_history(history, best):
 
 
 class Backups:
-    def __init__(self):
+    def __init__(self, folder):
+        self.folder = folder
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = None
 
@@ -53,22 +54,24 @@ class Backups:
         if self.pending:
             self.pending.result()
         tmp = tempfile.TemporaryDirectory(dir=store.RUN.parent)
-        for p in store.RUN.iterdir():
+        arm = Path(tmp.name) / self.folder.name
+        arm.mkdir()
+        for p in self.folder.iterdir():
             # All JSON and checkpoint files are replaced atomically.
             if p.suffix in (".json", ".pt") and p.name != "DONE.json":
-                os.link(p, Path(tmp.name) / p.name)
+                os.link(p, arm / p.name)
         if store.LOG.is_file():
             shutil.copyfile(store.LOG, Path(tmp.name) / "run.log")
         self.pending = self.pool.submit(self.send, tmp, epoch)
 
 
-def resume(model, optimizer, teacher, git):
-    path = store.RUN / "latest.pt"
+def resume(folder, model, optimizer, teacher, git):
+    path = folder / "latest.pt"
     if not path.exists():
         return [], None
     saved = torch.load(path, map_location="cpu", weights_only=True)
-    if saved["git"] != git:
-        raise ValueError("Checkpoint belongs to a different commit")
+    if saved["git"] != git or saved["arm"] != folder.name:
+        raise ValueError("Checkpoint belongs to a different commit or experimental arm")
     model.restore_trainable(saved["current"])
     optimizer.load_state_dict(saved["optimizer"])
     teacher.restore(saved["teacher"])
@@ -77,7 +80,7 @@ def resume(model, optimizer, teacher, git):
     if [e["epoch"] for e in history] != list(range(1, len(history) + 1)):
         raise ValueError("Invalid training history")
     # latest.pt is self-contained even if interrupted between remote file updates.
-    save_weights("best.pt", best)
-    save_history(history, best)
+    save_weights(folder, "best.pt", best)
+    save_history(folder, history, best)
     print("Restored epoch", len(history), "best", best["epoch"])
     return history, best

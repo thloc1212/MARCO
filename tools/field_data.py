@@ -1,8 +1,7 @@
-"""Group directed pairs by their images without dropping queries or inventing pairs."""
+"""Shuffle directed pairs and reuse repeated images without dropping queries."""
 
 import json
 import random
-from collections import defaultdict
 
 import torch
 from PIL import Image
@@ -39,27 +38,41 @@ def read_train():
     return list(keys), pairs
 
 
-def tiles(keys, pairs, width, seed):
-    # Different partitions per epoch. Opposite directions share the feature maps.
-    rng = random.Random(seed)
-    cats = defaultdict(list)
-    for i, (cat, _) in enumerate(keys):
-        cats[cat].append(i)
-    block = {}
-    for cat, indices in cats.items():
-        rng.shuffle(indices)
-        for j, i in enumerate(indices):
-            block[i] = (cat, j // width)
-    batches = defaultdict(list)
-    for pair in pairs:
-        a, b, _ = pair
-        batches[tuple(sorted([block[a], block[b]]))].append(pair)
-    values = list(batches.values())
-    rng.shuffle(values)
-    return values
+def plan(pairs, epoch, epochs, seed, batch_size=12):
+    """Random pairs across classes. Attempt each directed pair once for flow.
+
+    Both arms get identical batches and candidate IDs. The first k pairs of
+    each batch are candidates. Rebuild this schedule exactly on epoch resume.
+    """
+    if not 1 <= epoch <= epochs or not pairs or batch_size < 1:
+        raise ValueError("Bad plan")
+    ids = list(range(len(pairs)))
+    random.Random(seed).shuffle(ids)
+    selected = ids[epoch - 1 :: epochs]
+    picked = set(selected)
+    rest = [i for i in ids if i not in picked]
+    rng = random.Random(seed + epoch)
+    rng.shuffle(selected)
+    rng.shuffle(rest)
+    count = (len(ids) + batch_size - 1) // batch_size
+    # Balanced counts, including a short last batch on a smoke dataset.
+    start = 0
+    pos = 0
+    result = []
+    for i in range(count):
+        n = min(batch_size, len(ids) - i * batch_size)
+        # Cumulative quotas also work when the final batch has a single slot.
+        stop = (i * batch_size + n) * len(selected) // len(ids)
+        group = selected[pos:stop]
+        pos = stop
+        end = start + n - len(group)
+        result.append(([pairs[j] for j in group + rest[start:end]], len(group)))
+        start = end
+    rng.shuffle(result)
+    return result
 
 
-def pack(batch, device):
+def pack(batch, device, size=None):
     # Pack queries once by source (for sampling) and once by target (for GEMM).
     names = sorted({i for a, b, _ in batch for i in (a, b)})
     order = {i: j for j, i in enumerate(names)}
@@ -81,7 +94,12 @@ def pack(batch, device):
         dtype=torch.float32,
     )
     idx = (targets[:, :, 0] * n + targets[:, :, 1]).long().clamp_min(0)
-    return names, source, idx, targets[:, :, 2:], targets[:, :, 0] >= 0
+    xy = targets[:, :, 2:]
+    if size is not None:
+        # Mirror SPairDataset.get_points. Inputs to sample are fractions of size.
+        source = (source * size).clamp(1e-4, size - 1 - 1e-4) / size
+        xy = (xy * size).clamp(1e-4, size - 1 - 1e-4) / size
+    return names, source, idx, xy, targets[:, :, 0] >= 0
 
 
 def sample(x, source, idx):

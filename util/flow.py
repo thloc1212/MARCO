@@ -15,6 +15,7 @@ def compute_dense_flow(
     keypoints: torch.Tensor = None,
     ratio_thresh: float = 0.9,
     matmul_chunk: int = 4096,
+    batched_affine: bool = False,
 ) -> torch.Tensor:
     """Compute dense displacement field (img1 → img2) via mutual
     matching + Delaunay piecewise-affine interpolation.
@@ -133,7 +134,17 @@ def compute_dense_flow(
         Y = np.linalg.lstsq(A.T, Q[:, 1], rcond=None)[0]
         return np.array([[X[0], X[1], X[2]], [Y[0], Y[1], Y[2]]], dtype=np.float32)
 
-    Ms = np.stack([_simplex_affine(si) for si in range(len(tri.simplices))], axis=0)
+    if batched_affine:
+        # Same three-point affine systems, solved together with both RHS.
+        # Preserve the original least-squares fallback for singular simplices.
+        pts3 = src_xy[tri.simplices]
+        lhs = np.concatenate((pts3, np.ones((*pts3.shape[:2], 1))), axis=-1)
+        try:
+            Ms = np.linalg.solve(lhs, dst_xy[tri.simplices]).transpose(0, 2, 1).astype(np.float32)
+        except np.linalg.LinAlgError:
+            batched_affine = False
+    if not batched_affine:
+        Ms = np.stack([_simplex_affine(si) for si in range(len(tri.simplices))], axis=0)
 
     flow = np.zeros((H, W, 2), dtype=np.float32)
     m1_np = m1.detach().cpu().numpy()

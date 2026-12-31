@@ -4,9 +4,37 @@ import torch
 from torch.nn import functional as F
 
 from models.fields import diversity, penalty
+from util.geometry import (
+    create_batch_kernel_grid,
+    gaussian_kernel_generator,
+    normalize_coordinates,
+)
 
 from .field_data import normalize, pack, sample
 from .field_teacher import dense_loss
+
+
+def marco_ce(scores, xy, valid, sigma, size):
+    """Vectorized upstream GaussianCrossEntropyLoss, averaged over real points.
+
+    The target is in fractions of image size. The decoder uses align-corners.
+    Sample probabilities at fractional positions before taking log, as upstream.
+    """
+    n = round(scores.size(-1) ** 0.5)
+    centers = xy[valid] * size / (size - 1) * (n - 1)
+    grid = (
+        centers[:, None, None, :] + create_batch_kernel_grid(1, 1, 15, xy.device)[0, 0]
+    )
+    inside = ((grid > 0) & (grid < n - 1)).all(-1)
+    prob = scores[valid].float().softmax(-1).reshape(-1, 1, n, n)
+    samples = F.grid_sample(
+        prob + 1e-6,
+        normalize_coordinates(grid, (n, n)),
+        align_corners=True,
+        padding_mode="border",
+    )[:, 0]
+    kernel = gaussian_kernel_generator(15, sigma, xy.device)
+    return -(inside * kernel * samples.log()).sum((1, 2)).mean()
 
 
 def gaussian_ce(scores, xy, valid, sigma):
@@ -57,60 +85,79 @@ def interventions(images, n):
     return torch.cat((changed, warped)), grid(n)
 
 
-def train_batch(model, batch, rgb, cache, amp, sigma, *, mined=None):
-    device = cache.device
-    names, source, idx, xy, valid = pack(batch, device)
+def train_batch(model, batch, rgb, cache, amp, sigma, *, mined=()):
+    device, size = cache.device, rgb.shape[-1]
+    names, source, idx, xy, valid = pack(batch, device, size)
     count = len(names)
     ids = torch.tensor(names, device=device)
-    pick = torch.randperm(count, device=device)[:2]
-    n = model.fields.grid
-    views, warp = interventions(normalize(rgb[ids[pick]]), n)
+    use_fields = model.fields is not None
     with torch.autocast(device.type, enabled=amp, dtype=torch.bfloat16):
-        extra = model.prefix(views)
-        x = model.suffix(torch.cat((cache[ids], extra.to(cache.dtype))))
+        tokens = cache[ids]
+        if use_fields:
+            pick = torch.randperm(count, device=device)[:2]
+            n = model.fields.grid
+            with torch.autocast(device.type, enabled=False):
+                views, warp = interventions(normalize(rgb[ids[pick]]), n)
+            tokens = torch.cat((tokens, model.prefix(views).to(cache.dtype)))
+        x = model.suffix(tokens)
         visual = model.marco.upscale(x[:count])
-        pos = model.fields(x)
-    p = pos[:count]
-    high = F.interpolate(p, visual.shape[-2:], mode="bilinear", align_corners=False)
-    s = sample(visual, source, idx)
-    # Do not quantize the small field differences or the softmax.
-    with torch.autocast(device.type, enabled=amp, dtype=torch.bfloat16):
-        visual_scores = torch.bmm(s, visual.flatten(2))
-    src_position = sample(high, source, idx)
-    scores = visual_scores.float() - model.beta * penalty(src_position, high)
-    joint = gaussian_ce(scores / model.marco.softmax_temp, xy, valid, sigma)
-    local = -penalty(src_position, p) / 0.012
-    # A field node i represents the centre (i+0.5)/n at the full resolution.
-    field = gaussian_ce(local, (xy * n - 0.5) / (n - 1), valid, 1.0)
-    original = p[pick]
-    appearance = (pos[-2] - original[0]).square().mean()
-    target = F.grid_sample(
-        original[1:2], warp, align_corners=False, padding_mode="border"
-    )
-    overlap = warp.abs().amax(-1) < 1 - 1 / n
-    geometry = (
-        (pos[-1:] - target).square().mean(1) * overlap
-    ).sum() / overlap.sum().clamp_min(1)
-    spread, std = diversity(pos)
-    dense = joint.new_zeros(())
-    num_dense = 0
-    if mined is not None and mined[1] is not None:
-        pair, points = mined
-        num_dense = points.size(1)
-        dense = dense_loss(model, names, visual, p, pair, points, rgb.shape[-1])
-    loss = joint + dense + 0.25 * field + 4 * (appearance + geometry) + 0.4 * spread
+        pos = model.fields(x) if use_fields else None
+
+    # Keep the dot products and sparse subpixel supervision in float32.
+    visual = visual.float()
+    raw = torch.bmm(sample(visual, source, idx), visual.flatten(2))
+    temp = model.marco.softmax_temp
+    direct = marco_ce(raw / temp, xy, valid, sigma, size)
+    zero = direct.new_zeros(())
+    p = None
+    sparse = direct
+    field = appearance = geometry = spread = std = beta = zero
+    joint = direct
+    if use_fields:
+        p = pos[:count]
+        high = F.interpolate(p, visual.shape[-2:], mode="bilinear", align_corners=False)
+        src_position = sample(high, source, idx)
+        beta = model.beta
+        scores = raw - beta * penalty(src_position, high)
+        joint = marco_ce(scores / temp, xy, valid, sigma, size)
+        sparse = 0.5 * (direct + joint)
+        local = -penalty(src_position, p) / 0.012
+        # Map the CE target to the same grid used by interpolate(align_corners=False).
+        side = visual.shape[-1]
+        coord = xy * size / (size - 1) * (side - 1)
+        field_xy = ((coord + 0.5) * (n / side) - 0.5) / (n - 1)
+        field = gaussian_ce(local, field_xy, valid, 1.0)
+        original = p[pick]
+        appearance = (pos[-2] - original[0]).square().mean()
+        target = F.grid_sample(
+            original[1:2], warp, align_corners=False, padding_mode="border"
+        )
+        overlap = warp.abs().amax(-1) < 1 - 1 / n
+        geometry = (
+            (pos[-1:] - target).square().mean(1) * overlap
+        ).sum() / overlap.sum().clamp_min(1)
+        spread, std = diversity(pos)
+
+    num_dense = sum(points.size(1) for pair, points in mined)
+    dense = zero
+    for pair, points in mined:
+        dense = dense + dense_loss(model, names, visual, p, pair, points, size) * (
+            points.size(1) / num_dense
+        )
+    loss = sparse + dense + 0.25 * field + 4 * (appearance + geometry) + 0.4 * spread
     values = torch.stack(
         (
             loss,
+            direct,
             joint,
             dense,
-            joint.new_tensor(float(num_dense)),
+            zero.new_tensor(float(num_dense)),
             field,
             appearance,
             geometry,
             spread,
             std,
-            model.beta,
+            beta,
         )
     ).detach()
     return loss, values
@@ -118,6 +165,7 @@ def train_batch(model, batch, rgb, cache, amp, sigma, *, mined=None):
 
 LOG_KEYS = (
     "loss",
+    "visual_ce",
     "joint_ce",
     "dense_l2",
     "dense_points",

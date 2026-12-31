@@ -10,6 +10,42 @@ from .adapters import AdaptedBlock
 from .marco import MARCO
 
 
+def solve_fields(a, b, horizontal, vertical):
+    """Solve (L + diag(a+b))p = b by block elimination, in float32.
+
+    Row i has the form p_i = shift_i + gain_i @ p_{i+1} after eliminating
+    previous rows. Only W x W systems are needed. No dense (HW)^2 matrix.
+    Positive conductances and nonzero pole mass make the system SPD.
+    """
+    diagonal = (
+        a
+        + b
+        + F.pad(horizontal, (1, 0))
+        + F.pad(horizontal, (0, 1))
+        + F.pad(vertical, (0, 0, 1, 0))
+        + F.pad(vertical, (0, 0, 0, 1))
+    )
+    rows = (
+        torch.diag_embed(diagonal)
+        - torch.diag_embed(horizontal, offset=1)
+        - torch.diag_embed(horizontal, offset=-1)
+    )
+    links = torch.diag_embed(F.pad(vertical, (0, 0, 0, 1))).expand_as(rows)
+    rhs = torch.cat((b.unsqueeze(-1), links), -1)
+    saved = []
+    for i in range(a.shape[-2]):
+        system, target = rows[:, :, i], rhs[:, :, i]
+        if i:
+            prior = vertical[:, :, i - 1, :, None] * saved[-1]
+            system = system - prior[..., 1:]
+            target = target + F.pad(prior[..., :1], (0, a.shape[-1]))
+        saved.append(torch.linalg.solve_ex(system, target).result)
+    values = [saved[-1][..., :1]]
+    for row in reversed(saved[:-1]):
+        values.append(row[..., :1] + row[..., 1:] @ values[-1])
+    return torch.stack(values[::-1], dim=2).squeeze(-1)
+
+
 def harmonic(a, b, horizontal, vertical, steps):
     """Unrolled Jacobi on (L + diag(a+b)) p = b. Edges are undirected.
 
@@ -46,7 +82,8 @@ class PositionFields(nn.Module):
             nn.GroupNorm(8, 96),
             nn.GELU(),
         )
-        self.poles = nn.Conv2d(96, 2 * fields, 1)
+        # Spatial softmax cancels a channel-wise bias. Keep it for legacy states only.
+        self.poles = nn.Conv2d(96, 2 * fields, 1, bias=iterations is not None)
         self.edges = nn.Conv2d(96, 24, 1)
 
     def forward(self, tokens):
@@ -71,6 +108,8 @@ class PositionFields(nn.Module):
 
             wx = weight(emb[:, :, :, 1:] - emb[:, :, :, :-1])
             wy = weight(emb[:, :, 1:] - emb[:, :, :-1])
+            if self.iterations is None:
+                return solve_fields(a, b, wx, wy)
             return harmonic(a, b, wx, wy, self.iterations)
 
 
@@ -101,7 +140,7 @@ def diversity(p):
 class JointFields(nn.Module):
     """Frozen DINO prefix, trainable AdaptFormer, MARCO upsampler and field branch."""
 
-    def __init__(self, marco, **kwargs):
+    def __init__(self, marco, *, use_fields=True, **kwargs):
         super().__init__()
         self.marco = marco.requires_grad_(False)
         self.marco.upscale.requires_grad_(True)
@@ -110,12 +149,15 @@ class JointFields(nn.Module):
         for b in blocks:
             if isinstance(b, AdaptedBlock):
                 b.adapter.requires_grad_(True)
-        self.fields = PositionFields(marco.embed_dim, **kwargs)
-        self.strength = nn.Parameter(torch.tensor(-1.2))
+        self.fields = PositionFields(marco.embed_dim, **kwargs) if use_fields else None
+        self.strength = nn.Parameter(torch.tensor(-1.2)) if use_fields else None
 
     def train(self, mode=True):
         super().train(mode)
         self.marco.dino.eval()
+        for block in self.marco.dino.blocks:
+            if isinstance(block, AdaptedBlock):
+                block.adapter.train(mode)
         return self
 
     @property
@@ -141,7 +183,9 @@ class JointFields(nn.Module):
 
     def encode(self, images):
         z = self.suffix(self.prefix(images))
-        return self.marco.upscale(z), self.fields(z)
+        return self.marco.upscale(z), self.fields(
+            z
+        ) if self.fields is not None else None
 
     def score(self, src, dst, query, size):
         """Queries are independent. No target landmarks, boxes or masks enter."""
@@ -150,6 +194,9 @@ class JointFields(nn.Module):
         shape = y.shape[-2:]
         feat = MARCO.sample_descriptors(x, query, (size, size))
         sim = feat @ y.flatten(2)
+        if self.fields is None:
+            raw = sim.float().reshape(*sim.shape[:2], *shape)
+            return raw, raw
         # Match training's interpolation convention on both sides of the pair.
         high = F.interpolate(p, shape, mode="bilinear", align_corners=False)
         pos = MARCO.sample_descriptors(high, query, (size, size))
@@ -166,7 +213,12 @@ class JointFields(nn.Module):
         if n != 2 or h != w:
             raise ValueError("Expected square source-target pairs")
         x, p = self.encode(images.flatten(0, 1))
-        scores, _ = self.score((x[::2], p[::2]), (x[1::2], p[1::2]), query, h)
+        scores, _ = self.score(
+            (x[::2], None if p is None else p[::2]),
+            (x[1::2], None if p is None else p[1::2]),
+            query,
+            h,
+        )
         return self.marco.predict_from_logits(scores, (h, w))
 
     def trainable_state(self):

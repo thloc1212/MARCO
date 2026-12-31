@@ -49,7 +49,7 @@ def mine(fmaps, masks, anchors, *, training=False):
     if not small[0].any() or not small[1].any():
         return "empty_mask", None
     try:
-        dense = flow.compute_dense_flow(fmaps, small, keypoints=scaled)
+        dense = flow.compute_dense_flow(fmaps, small, keypoints=scaled, batched_affine=training)
     except QhullError:
         return "degenerate_geometry", None
     except ValueError as e:

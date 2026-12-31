@@ -11,7 +11,7 @@ from models.adapters import AdaptedBlock
 from models.fields import JointFields, harmonic, penalty
 from models.marco import MARCO
 from tools import experiment
-from tools.field_data import normalize, pack, sample, tiles
+from tools.field_data import normalize, pack, plan, sample
 from tools.field_loss import train_batch
 from tools.field_teacher import OnlineTeacher, dense_loss
 from tools.train_fields import report
@@ -105,8 +105,7 @@ class FieldTests(unittest.TestCase):
         torch.testing.assert_close(1 - p, harmonic(b, a, horizontal, vertical, 100))
 
     def test_pack(self):
-        keys = [("cat", "x"), ("cat", "y"), ("cat", "z")]
-        groups = tiles(keys, self.data, 1, 7)
+        groups = [batch for batch, _ in plan(self.data, 1, 2, 7, 2)]
         self.assertCountEqual([x for group in groups for x in group], self.data)
         names, src, index, target, valid = pack(self.data, "cpu")
         self.assertEqual(names, [0, 1, 2])

@@ -130,7 +130,13 @@ class Audit(unittest.TestCase):
             remote = Path(temp) / "remote"
             with (
                 patch.dict(os.environ, RCLONE_CONFIG=os.devnull),
-                patch.multiple(st, RUN=local, RR=str(remote), LOG=Path(temp) / "log"),
+                patch.multiple(
+                    st,
+                    RUN_ID="e0-e4-01",
+                    RUN=local,
+                    RR=str(remote),
+                    LOG=Path(temp) / "log",
+                ),
             ):
                 st.restore()
                 st.write(local / "config.json", {"git": st.git_sha()})

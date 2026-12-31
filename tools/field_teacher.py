@@ -48,7 +48,7 @@ class OnlineTeacher:
         self.net.marco.load_state_dict(state, strict=True)
 
     @torch.no_grad()
-    def targets(self, pair, cache, masks, amp):
+    def targets(self, pair, cache, masks, amp, generator=None):
         a, b, links = pair
         size = masks.size(-1)
         anchors = torch.tensor(
@@ -61,18 +61,23 @@ class OnlineTeacher:
         _, pool = mine(features.float(), masks[choice], anchors, training=True)
         if pool is None or pool.shape[1] < 100:
             return None
-        ids = torch.randperm(pool.shape[1], device=cache.device)[:300]
+        ids = torch.randperm(pool.shape[1], device=cache.device, generator=generator)[
+            :300
+        ]
         return pool[:, ids].float()
 
 
 def dense_loss(model, names, visual, fields, pair, points, size):
-    """Train the fused score against the EMA teacher's dense correspondences."""
+    """Keep direct visual supervision when also training the fused score."""
     i, j = names.index(pair[0]), names.index(pair[1])
 
     def take(k):
-        return visual[k : k + 1].float(), fields[k : k + 1]
+        return visual[k : k + 1].float(), None if fields is None else fields[k : k + 1]
 
-    joint, _ = model.score(take(i), take(j), points[:1], size)
+    joint, raw = model.score(take(i), take(j), points[:1], size)
     h, w = joint.shape[-2:]
     objective = SoftArgmaxL2Loss(h, w, tau=model.marco.softmax_temp)
-    return objective(joint, points[1:], (size, size)) / points.size(1)
+    value = objective(raw, points[1:], (size, size))
+    if fields is not None:
+        value = 0.5 * (value + objective(joint, points[1:], (size, size)))
+    return value / points.size(1)

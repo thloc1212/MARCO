@@ -80,7 +80,7 @@ if __name__ == "__main__":
     action, ds, name = sys.argv[1:]
     if (
         ds != "spair"
-        or name not in ("e0-e4-01", "fields-joint-01")
+        or name not in ("e0-e4-01", "fields-paired-02")
         or action not in ("tail", "all")
     ):
         raise SystemExit(2)
