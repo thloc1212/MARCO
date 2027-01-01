@@ -80,11 +80,19 @@ if __name__ == "__main__":
     action, ds, name = sys.argv[1:]
     if (
         ds != "spair"
-        or name not in ("e0-e4-01", "fields-paired-02")
+        or name not in ("e0-e4-01", "fields-paired-02", "anchor-quality-01")
         or action not in ("tail", "all")
     ):
         raise SystemExit(2)
     log = Path(os.environ["SC_HOME"]) / "logs" / ds / (name + ".log")
+    if action == "all":
+        for other in log.parent.glob("*.lock"):
+            if other.stem != name:
+                with other.open("a") as lock:
+                    if not acquire(lock):
+                        raise SystemExit(
+                            f"{other.stem} still active. Finish it before switching."
+                        )
     try:
         sys.exit(
             follow(

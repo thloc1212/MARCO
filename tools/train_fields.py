@@ -14,6 +14,8 @@ from util.ema import get_ema_momentum
 from util.losses import WarmupCosineSchedule
 
 from . import storage as store
+from .anchor_quality import LR as QUALITY_LR
+from .anchor_quality import QualityTeacher
 from .experiment import (
     SIZE,
     Features,
@@ -69,12 +71,20 @@ def make_optimizer(model):
                 {"name": "strength", "params": [model.strength], "lr": 1e-3},
             ]
         )
+    if hasattr(model, "quality"):
+        groups.append(
+            {
+                "name": "quality",
+                "params": list(model.quality.parameters()),
+                "lr": QUALITY_LR,
+            }
+        )
     actual = [id(p) for group in groups for p in group["params"]]
     intended = {
         id(p)
         for k, p in model.named_parameters()
         if ".adapter." in k
-        or k.startswith(("marco.upscale.", "fields."))
+        or k.startswith(("marco.upscale.", "fields.", "quality."))
         or k == "strength"
     }
     trainable = {id(p) for p in model.parameters() if p.requires_grad}
@@ -108,8 +118,13 @@ def verify_changes(model, before, steps, *, require_all=True):
     return changes
 
 
-def train_epoch(model, opt, teacher, data, epoch, amp):
+def train_epoch(model, opt, teacher, data, epoch, amp, *, planned=None):
     links, rgb, cache, masks = data
+    quality = isinstance(teacher, QualityTeacher)
+    if quality:
+        teacher.begin()
+        bce_total = cache.new_zeros((), dtype=torch.float32)
+        bce_steps = 0
     batches = plan(links, epoch, EPOCHS, SEED, BATCH)
     torch.manual_seed(SEED + epoch)
     # Match configs/train/train.yaml. These are step counts, independent of epoch count.
@@ -124,7 +139,7 @@ def train_epoch(model, opt, teacher, data, epoch, amp):
         g["name"]: torch.zeros((), device=cache.device) for g in opt.param_groups
     }
     print(
-        f"Train epoch {epoch}/{EPOCHS}: {len(links)} directed pairs, {len(batches)} optimizer steps"
+        f"Train epoch {epoch}/{planned or EPOCHS}: {len(links)} directed pairs, {len(batches)} optimizer steps"
     )
     sampler = torch.Generator(device=cache.device)
     for step, (batch, candidates) in enumerate(batches, 1):
@@ -135,23 +150,39 @@ def train_epoch(model, opt, teacher, data, epoch, amp):
             attempted += 1
             # Field augmentations and earlier mining successes cannot change this sample's RNG.
             sampler.manual_seed(SEED + (offset + step) * BATCH + j)
-            points = teacher.targets(pair, cache, masks, amp, sampler)
-            if points is not None:
-                kept += 1
-                mined.append((pair, points))
+            if quality:
+                result = teacher.targets(
+                    pair, cache, masks, amp, sampler, model.quality, offset + step
+                )
+                if result is not None:
+                    mined.append((pair, *result))
+            else:
+                points = teacher.targets(pair, cache, masks, amp, sampler)
+                if points is not None:
+                    mined.append((pair, points))
+        kept += len(mined)
         loss, values = train_batch(model, batch, rgb, cache, amp, sigma, mined=mined)
+        if quality:
+            qloss = teacher.quality_loss(model.quality, offset + step)
+            if qloss is not None:
+                loss = loss + qloss
+                bce_total += qloss.detach()
+                bce_steps += 1
         loss.backward()
         if step == 1:
             missing = [
                 k
                 for k, p in model.named_parameters()
                 if p.requires_grad != (p.grad is not None)
+                and not (quality and not bce_steps and k.startswith("quality."))
             ]
             if missing or not torch.isfinite(values).all():
                 raise FloatingPointError(
                     f"Invalid first batch or disconnected parameters: {missing}"
                 )
         for group in opt.param_groups:
+            if group["name"] == "quality" and not bce_steps:
+                continue
             # A large auxiliary gradient should never consume MARCO's clipping budget.
             norm = torch.nn.utils.clip_grad_norm_(
                 group["params"], 0.1, error_if_nonfinite=True
@@ -160,7 +191,12 @@ def train_epoch(model, opt, teacher, data, epoch, amp):
         opt.step()
         teacher.step(get_ema_momentum(offset + step - 1, 5 * len(batches)))
         if step == min(5, len(batches)):
-            changes = verify_changes(model, initial, step, require_all=epoch == 1)
+            changes = verify_changes(
+                model,
+                initial,
+                step,
+                require_all=epoch == 1 and (not quality or bce_steps > 0),
+            )
             del initial
         totals = values if totals is None else totals + values
         seen += len(batch)
@@ -171,6 +207,9 @@ def train_epoch(model, opt, teacher, data, epoch, amp):
                     k: report[k]
                     for k in ("loss", "visual_ce", "dense_l2", "dense_points")
                 }
+            if quality:
+                report["quality_bce"] = float(bce_total) / max(1, bce_steps)
+                report["loss"] += report["quality_bce"]
             if not all(map(math.isfinite, report.values())):
                 raise FloatingPointError("Non-finite losses")
             eta = (time.monotonic() - started) * (len(batches) - step) / step / 60
@@ -181,7 +220,7 @@ def train_epoch(model, opt, teacher, data, epoch, amp):
                         f"GPU peak allocated {torch.cuda.max_memory_allocated(cache.device) / 2**30:.2f} GiB"
                     )
             print(
-                f"epoch {epoch}/{EPOCHS} step {step}/{len(batches)} pairs {seen} "
+                f"epoch {epoch}/{planned or EPOCHS} step {step}/{len(batches)} pairs {seen} "
                 + " ".join(f"{k}={v:.5f}" for k, v in report.items())
                 + f" sigma={sigma:.3f} dense_pairs={kept}/{attempted} ETA {eta:.1f} min"
             )
@@ -191,6 +230,11 @@ def train_epoch(model, opt, teacher, data, epoch, amp):
         raise ValueError(
             "No valid dense matches in the entire epoch. Check training masks."
         )
+    if quality:
+        if not bce_steps or not grad_totals["quality"].item():
+            raise RuntimeError("No online supervision for the quality head")
+        report["probe"] = teacher.metrics()
+        print("Training reliability probes", report["probe"])
     return dict(
         report,
         steps=len(batches),
@@ -214,8 +258,9 @@ def features(model, device, limit):
 def validate(model, device, limit):
     model.eval()
     feats = features(model, device, limit)
+    visual_name = "quality" if hasattr(model, "quality") else "control"
     results = (
-        {"control": []} if model.fields is None else {"joint": [], "visual_only": []}
+        {visual_name: []} if model.fields is None else {"joint": [], "visual_only": []}
     )
     cases = pairs("val")
     print(f"Validation: {len(cases)} SPair val pairs, {SIZE}px")
@@ -236,44 +281,54 @@ def validate(model, device, limit):
 def fit(model, device, cfg, limit, folder):
     arm = folder.name
     opt = make_optimizer(model)
-    teacher = OnlineTeacher(model)
+    quality = hasattr(model, "quality")
+    teacher = QualityTeacher(model) if quality else OnlineTeacher(model)
+    epochs = cfg.get("fit_epochs", EPOCHS)
     history, best = resume(folder, model, opt, teacher, cfg["git"])
-    if len(history) < EPOCHS:
+    if len(history) < epochs:
         print("Loading train annotations and caching frozen DINO blocks")
-        keys, links = read_train()
+        keys, links = read_train(scales=teacher.scales) if quality else read_train()
         masks = train_masks(keys, TRAIN_SIZE, device)
         rgb, cache = precache(model, keys, TRAIN_SIZE, device, cfg["bf16"], 4)
         with Backups(folder) as uploader:
-            for epoch in range(len(history) + 1, EPOCHS + 1):
+            for epoch in range(len(history) + 1, epochs + 1):
                 stats = train_epoch(
-                    model, opt, teacher, (links, rgb, cache, masks), epoch, cfg["bf16"]
+                    model,
+                    opt,
+                    teacher,
+                    (links, rgb, cache, masks),
+                    epoch,
+                    cfg["bf16"],
+                    planned=epochs,
                 )
                 val = validate(model, device, limit)
-                history.append(dict(epoch=epoch, train=stats, validation=val))
+                history.append({"epoch": epoch, "train": stats, "validation": val})
                 current = model.trainable_state()
                 score = val[arm]["PCK@0.05"]
                 if best is None or score > best["score"]:
-                    best = dict(
-                        epoch=epoch,
-                        score=score,
-                        weights=current,
-                        git=cfg["git"],
-                        arm=arm,
-                        branch=dict(BRANCH, use_fields=model.fields is not None),
-                    )
+                    best = {
+                        "epoch": epoch,
+                        "score": score,
+                        "weights": current,
+                        "git": cfg["git"],
+                        "arm": arm,
+                        "branch": dict(BRANCH, use_fields=model.fields is not None),
+                    }
+                    if quality:
+                        best["ema"] = teacher.state()["ema"]
                     save_weights(folder, "best.pt", best)
                 save_weights(
                     folder,
                     "latest.pt",
-                    dict(
-                        current=current,
-                        teacher=teacher.state(),
-                        best=best,
-                        optimizer=opt.state_dict(),
-                        history=history,
-                        git=cfg["git"],
-                        arm=arm,
-                    ),
+                    {
+                        "current": current,
+                        "teacher": teacher.state(),
+                        "best": best,
+                        "optimizer": opt.state_dict(),
+                        "history": history,
+                        "git": cfg["git"],
+                        "arm": arm,
+                    },
                 )
                 save_history(folder, history, best)
                 print(
@@ -499,16 +554,16 @@ def main():
         store.write(meta, cfg)
     store.write(
         store.RUN / "environment.json",
-        dict(
-            torch=str(torch.__version__),
-            cuda=torch.version.cuda,
-            python=sys.version,
-            gpu=torch.cuda.get_device_name(device),
-            memory_gib=round(mem, 1),
-            requirements=(store.ROOT / "tools/requirements.txt")
+        {
+            "torch": str(torch.__version__),
+            "cuda": torch.version.cuda,
+            "python": sys.version,
+            "gpu": torch.cuda.get_device_name(device),
+            "memory_gib": round(mem, 1),
+            "requirements": (store.ROOT / "tools/requirements.txt")
             .read_text()
             .splitlines(),
-        ),
+        },
     )
     store.snapshot()
     print(

@@ -11,7 +11,7 @@ from torchvision.transforms.functional import pil_to_tensor
 from .experiment import SP
 
 
-def read_train():
+def read_train(*, scales=None):
     base = SP / "PairAnnotation" / "trn"
     ids = (SP / "Layout/large/trn.txt").read_text().splitlines()
     if len(ids) != 53340 or len(set(ids)) != len(ids):
@@ -32,7 +32,15 @@ def read_train():
         links = list(zip(xy(row, "src"), xy(row, "trg"), strict=True))
         if not links:
             raise ValueError(name)
-        pairs.append((lookup(row, "src"), lookup(row, "trg"), links))
+        a, b = lookup(row, "src"), lookup(row, "trg")
+        pairs.append((a, b, links))
+        if scales is not None:
+            lengths = []
+            for side in ("src", "trg"):
+                w, h = row[side + "_imsize"][:2]
+                x, y, u, v = row[side + "_bndbox"]
+                lengths.append(max((u - x) / w, (v - y) / h))
+            scales[a, b] = tuple(lengths)
     if sum(len(v) for a, b, v in pairs) != 371616:
         raise ValueError("Unexpected point count")
     return list(keys), pairs

@@ -1,0 +1,32 @@
+# Learning which dense matches to keep
+
+Run `bash tools/molab.sh all spair anchor-quality-01` from the pinned checkout on a CUDA GPU with BF16. The launcher needs the private Drive file in `/marimo`, outside Git. It starts one detached worker and tails its log. Ctrl+C closes the viewer. Repeating the same command reattaches or restores the last uploaded epoch. Only use one active session per run ID. The session must stay alive for the job to run.
+
+## Research question
+
+Does MARCO's cluster filter disproportionately discard *correct* proposals far from sparse annotations? Can an online estimator trained on deliberately withheld landmarks recover useful supervision there, and does it help the student localize unseen landmark types?
+
+[MARCO](https://arxiv.org/abs/2604.18267) mines dense flow and checks clusters against sparse annotations. [Jamais Vu](https://arxiv.org/abs/2506.08220) studies transfer to new keypoints. Confidence selection and pseudo-label denoising have substantial precedent in [SemiMatch](https://arxiv.org/abs/2203.16038) and [SCorrSAN](https://arxiv.org/abs/2208.06974). Our experimental question concerns false rejection conditional on distance to supervision, including predictions discarded by the original filter.
+
+## One fit
+
+1. Initialize the frozen DINOv2 ViT-L/14 reg4 trunk, fresh MARCO adapters and upsamplers, and a 14 → 32 → 16 → 1 reliability head. Reuse the frozen prefix within the session. Check the initialization digest against the previous seed-17 control. The field branch is disabled.
+2. All annotated keypoints supervise the student's sparse loss. On pairs scheduled for mining, withhold max(1, floor(n/3)) links from the teacher's interpolation and filtering when n ≥ 2. A singleton stays visible. The EMA teacher predicts dense matches from its descriptors, visible links and training masks. Keep a table of valid proposals before filtering and record the filter decision.
+3. Read proposals at withheld source points and a random pool of at most 1,200 source pixels. [Evidence](../tools/anchor_quality.py) uses distance to visible supports, support consistency, original filter metadata, feature similarity, two directional peaks, margins and localization errors relative to the proposal. Reverse queries start at the proposed destination. Commit the selection before reading any withheld destination.
+4. A valid probe is positive when the proposed destination is within 5% of the longer side of the resized target box. Missing proposals have no label. Train on both accepted and rejected proposals with a replay buffer of 2,048 recent probes, at most 128 per update. Labels are observed errors at annotated locations. Extrapolation to other pixels is an assumption.
+5. Sort the random pool by distance to the closest visible source anchor. Split into up to 300 consecutive groups with at most four candidates each and keep one winner per group. Skip the dense loss on pools below 100. This keeps the number of winners on either side of a distance cut within one of proportional allocation to the **raw pool**. It does not constrain the sum of their weights. Interpolate from the original keep flag to the predicted probability over the first 1,000 steps. Clamp selected weights to at least 0.05 and normalize to mean one within each pair.
+6. One AdamW step updates MARCO via sparse cross-entropy and weighted dense soft-argmax L2, and the reliability head via binary cross-entropy. Both inputs to the head and weights used for dense training are detached from the respective other objective. Clip each optimizer group separately. The teacher follows MARCO by EMA. Inference uses only the student visual model.
+
+Train seven epochs to match the seven saved epochs of the historical control, keeping its eight-epoch mining schedule, batch order, seed and visual optimizer. This gives 4,445 steps per epoch, 12 directed pairs per step and 46,673 mining attempts overall. Some attempts may yield no valid supervision. The control uses the earlier reproduction's mask and mining budget choices. The released checkpoint is a separate reference.
+
+## Reading the results
+
+- Choose the best epoch using SPair-71k validation PCK@0.05. Inspect training gradients, probe coverage and weighted far fraction in `quality/history.json`. The latest checkpoint contains the optimizer, current student, EMA, probe buffer, history and best state.
+- Test on 12,234 SPair-71k directions and 8,254 directions with SPair-U annotations at 840 px. See `quality/metrics.json`. Look first at `summary.json` → `quality_minus_control_pp` → `unseen` → `PCK@0.05`. Check seen points and the subset excluding tvmonitor. Compare with the historical released model under `quality_minus_E0_pp`.
+- The previous control is accessed read-only after student selection and testing. Reuse a verified completed summary when available. Otherwise evaluate the pinned best weights once and save under `reference/` in the new run. If missing or changed, retain the released reference. When both complete shard sets exist, `paired_control` groups the two directions of each image pair in 3,000 bootstrap resamples. Repeated images and training-seed uncertainty remain.
+- `quality/quality-val.json` uses the selected epoch's EMA teacher and head at 630 px. Compare correct matches recovered and lost under equal counts per category and per category × distance bin. This compares ranking rules on a common teacher. Training uses local competitions in the random pool. Validation hides known landmark instances. SPair-U evaluates different landmark types.
+- For the historical diagnostic only, run `python -m tools.quality_pilot /path/to/e0-e4-01/shards/mining`. This requires the original E3 validation shards. A separate logistic model trains on 17 categories and predicts the excluded category. Its weights never enter the main run. The paired rejection diagnostic uses only directions with correct raw proposals in both distance bins. It averages eligible directions per unordered pair before bootstrapping.
+
+## Limits
+
+A single run changes masking, selection, and weighting together. Establishing which change matters needs separate matched-budget ablations, other seeds and transfer beyond the current split. Correctness at withheld locations is a conditional proxy. A teacher may have encountered the same semantic keypoint or image in another training step. This procedure cannot repair a missing proposal or determine the ground truth of every unlabeled pixel.

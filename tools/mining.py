@@ -38,7 +38,7 @@ def partition(row):
     return sorted(rank[n:]), sorted(rank[:n])
 
 
-def mine(fmaps, masks, anchors, *, training=False):
+def mine(fmaps, masks, anchors, *, training=False, candidates=False):
     """No hidden coordinates can enter this function, including as Delaunay constraints."""
     h, w = masks.shape[-2:]
     grid = fmaps.shape[-2:]
@@ -64,7 +64,7 @@ def mine(fmaps, masks, anchors, *, training=False):
         return "insufficient_flow", None
     labels = flow.kmeans_bic(pixels, k_init=7, k_min=3)
     good = flow.filter_clusters_by_keypoints(dense, valid, labels, anchors)
-    if training:
+    if training and not candidates:
         return "ok", flow.collect_matches(dense, valid, labels, good, masks)
     before = flow.collect_matches(
         dense, valid, labels, torch.unique(labels).tolist(), masks

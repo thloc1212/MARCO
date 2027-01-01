@@ -138,12 +138,12 @@ def train_batch(model, batch, rgb, cache, amp, sigma, *, mined=()):
         ).sum() / overlap.sum().clamp_min(1)
         spread, std = diversity(pos)
 
-    num_dense = sum(points.size(1) for pair, points in mined)
+    num_dense = sum(entry[1].size(1) for entry in mined)
     dense = zero
-    for pair, points in mined:
-        dense = dense + dense_loss(model, names, visual, p, pair, points, size) * (
-            points.size(1) / num_dense
-        )
+    for pair, points, *weights in mined:
+        dense = dense + dense_loss(
+            model, names, visual, p, pair, points, size, *weights
+        ) * (points.size(1) / num_dense)
     loss = sparse + dense + 0.25 * field + 4 * (appearance + geometry) + 0.4 * spread
     values = torch.stack(
         (

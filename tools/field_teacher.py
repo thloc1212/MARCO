@@ -67,7 +67,7 @@ class OnlineTeacher:
         return pool[:, ids].float()
 
 
-def dense_loss(model, names, visual, fields, pair, points, size):
+def dense_loss(model, names, visual, fields, pair, points, size, weights=None):
     """Keep direct visual supervision when also training the fused score."""
     i, j = names.index(pair[0]), names.index(pair[1])
 
@@ -77,7 +77,7 @@ def dense_loss(model, names, visual, fields, pair, points, size):
     joint, raw = model.score(take(i), take(j), points[:1], size)
     h, w = joint.shape[-2:]
     objective = SoftArgmaxL2Loss(h, w, tau=model.marco.softmax_temp)
-    value = objective(raw, points[1:], (size, size))
+    value = objective(raw, points[1:], (size, size), visible_kps=weights)
     if fields is not None:
         value = 0.5 * (value + objective(joint, points[1:], (size, size)))
     return value / points.size(1)
