@@ -12,10 +12,12 @@ import torch
 from models.fields import JointFields
 
 from . import anchor_quality as aq
+from . import anchor_repair as repair
 from . import storage as store
 from .experiment import SIZE, fresh_marco
 from .quality_comparison import comparison, rows
 from .quality_eval import assess
+from .repair_report import compare_saved
 from .train_fields import (
     BATCH,
     E0,
@@ -95,7 +97,8 @@ def reference(model, device, limit):
 
 
 def main():
-    if store.RUN_ID != RUN_ID:
+    repairing = store.RUN_ID == repair.RUN_ID
+    if not repairing and store.RUN_ID != RUN_ID:
         raise RuntimeError("Launch through tools/molab.sh all spair " + RUN_ID)
     store.check_run()
     if (store.RUN / "DONE.json").exists():
@@ -120,7 +123,7 @@ def main():
     model.quality = aq.predictor().to(device)
     cfg = {
         "git": store.git_sha(),
-        "run": RUN_ID,
+        "run": store.RUN_ID,
         "assets": store.ASSETS,
         "seed": SEED,
         "stages": 1,
@@ -145,6 +148,15 @@ def main():
         "selection": "SPair validation PCK@0.05",
         "test": ["SPair-71k", "SPair-U"],
     }
+    if repairing:
+        cfg.pop("reference_sha256")
+        cfg.update(
+            loss="sparse CE + unweighted dense L2 + detached-input reliability BCE",
+            dense_anchors="all training annotations",
+            exchange="within pair and distance band, low accept for high reject",
+            distance_fraction=repair.DISTANCE,
+            probability_threshold=0.5,
+        )
     path = store.RUN / "config.json"
     if path.exists() and json.loads(path.read_bytes()) != json.loads(json.dumps(cfg)):
         raise ValueError("Use the original run config")
@@ -163,7 +175,8 @@ def main():
         },
     )
     print(
-        "Online anchor quality + MARCO, one fit, no fields.",
+        store.RUN_ID,
+        "+ MARCO, one fit, no fields.",
         cfg["trainable_visual"],
         "+",
         cfg["trainable_quality"],
@@ -188,11 +201,33 @@ def main():
     audit = assess(model, folder, device, limit)
     print("Held-out anchor validation", audit)
     store.snapshot()
-    control = reference(model, device, limit)
     baseline = {
         k: dict(zip(["PCK@0.01", "PCK@0.05", "PCK@0.10"], v, strict=True))
         for k, v in E0.items()
     }
+    if repairing:
+        summary = {
+            "repair": result,
+            "validation_probes": audit,
+            "E0": baseline,
+            "repair_minus_E0_pp": difference(result["scores"], baseline),
+            "comparisons": compare_saved(folder, result["scores"], difference),
+        }
+        store.write(store.RUN / "summary.json", summary)
+        print("Repair PCK@0.05, SPair-71k and SPair-U unseen")
+        for key in ("spair", "unseen"):
+            print(
+                key,
+                result["scores"][key]["PCK@0.05"],
+                "vs E0 (pp)",
+                summary["repair_minus_E0_pp"][key]["PCK@0.05"],
+            )
+            for label, ref in summary["comparisons"].items():
+                metric = "old" if key == "spair" else "new"
+                print("vs", label, ref["paired"][metric + "@0.05"])
+        store.snapshot(final=True)
+        return
+    control = reference(model, device, limit)
     summary = {
         "quality": result,
         "validation_probes": audit,

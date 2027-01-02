@@ -6,7 +6,7 @@ export LC_ALL=C LANG=C PYTHONUNBUFFERED=1 PYTHONUTF8=1
 export SC_HOME=/marimo/marco
 export PATH="$SC_HOME/bin:$PATH"
 export RCLONE_CONFIG=/marimo/secrets/rclone.conf
-[[ ${2:-} == spair && ( ${3:-} == e0-e4-01 || ${3:-} == fields-paired-02 || ${3:-} == anchor-quality-01 ) ]] || { echo 'Expected all|tail spair anchor-quality-01 (old runs require their pinned commit)'; exit 2; }
+[[ ${2:-} == spair && ( ${3:-} == e0-e4-01 || ${3:-} == fields-paired-02 || ${3:-} == anchor-quality-01 || ${3:-} == anchor-repair-01 ) ]] || { echo 'Expected all|tail spair anchor-repair-01 (old runs require their pinned commit)'; exit 2; }
 export SC_RUN_ID="$3"
 if [[ "$1" == all || "$1" == tail ]]; then
     exec python3 tools/launch.py "$@"
@@ -36,7 +36,7 @@ if [[ ! -f "$pkg/ready" ]]; then
     touch "$pkg/ready"
 fi
 "$pkg/bin/python" -m tools.storage prepare
-if [[ "$3" == anchor-quality-01 ]]; then
+if [[ "$3" == anchor-quality-01 || "$3" == anchor-repair-01 ]]; then
     "$pkg/bin/python" -m tools.train_quality
 elif [[ "$3" == fields-paired-02 ]]; then
     "$pkg/bin/python" -m tools.train_fields

@@ -42,6 +42,46 @@ def probe(features, head, spec):
     return result
 
 
+def exchange_probe(rows):
+    """Exact expectation under uniform within-pair exchanges on sparse probes.
+
+    No simulation seed required. Labels are used only after both pools are fixed.
+    """
+    total = correct = swaps = directions = 0
+    lost = recovered = 0.0
+    for row in rows:
+        groups = [([], []), ([], [])]
+        for p, hit, keep, far in row["candidates"]:
+            remove, replace = groups[int(far)]
+            if keep:
+                total += 1
+                correct += int(hit)
+                if p < 0.5:
+                    remove.append(hit)
+            elif p >= 0.5:
+                replace.append(hit)
+        changed = False
+        for remove, replace in groups:
+            k = min(len(remove), len(replace))
+            if k:
+                changed = True
+                swaps += k
+                lost += k * fmean(remove)
+                recovered += k * fmean(replace)
+        directions += int(changed)
+    return {
+        "selected": total,
+        "changed_directions": directions,
+        "exchanges": swaps,
+        "expected_lost": round(lost, 4),
+        "expected_recovered": round(recovered, 4),
+        "original_precision_pct": round(100 * correct / max(1, total), 4),
+        "expected_precision_pct": round(
+            100 * (correct - lost + recovered) / max(1, total), 4
+        ),
+    }
+
+
 def aggregate(rows):
     data = [
         (r["class"], p, int(hit), int(keep), int(far))
@@ -84,6 +124,7 @@ def aggregate(rows):
         "hidden": hidden,
         "raw": stats(set(range(len(data)))),
         "original_filter": stats(old),
+        "within_pair_exchange": exchange_probe(rows),
         "same_count_per_class": rank(False),
         "same_count_per_class_and_distance": rank(True),
         "brier": fmean((p - y) ** 2 for _, p, y, _, _ in data),

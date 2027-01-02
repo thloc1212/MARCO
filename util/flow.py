@@ -9,27 +9,8 @@ from torch_kmeans.clustering.kmeans import KMeans
 
 # ── Dense flow ────────────────────────────────────────────────────────────────
 
-def compute_dense_flow(
-    fmaps: torch.Tensor,
-    masks: torch.Tensor,
-    keypoints: torch.Tensor = None,
-    ratio_thresh: float = 0.9,
-    matmul_chunk: int = 4096,
-    batched_affine: bool = False,
-) -> torch.Tensor:
-    """Compute dense displacement field (img1 → img2) via mutual
-    matching + Delaunay piecewise-affine interpolation.
-
-    Args:
-        fmaps:  [2, C, H, W] feature maps for the image pair.
-        masks:  [2, H, W] bool masks on the feature-map grid.
-        keypoints: [2, K, 2] (x, y) in feature-map coords (optional hard constraints).
-        ratio_thresh: Lowe ratio test threshold.
-        matmul_chunk: chunk size for streaming dot-products.
-
-    Returns:
-        flow: [H, W, 2] float32 displacement in feature-map pixels; zeros outside mask.
-    """
+def image_matches(fmaps, masks, ratio_thresh=0.9, matmul_chunk=4096):
+    """Mutual matches before any keypoint constraints. Safe to share across masks of GT."""
     assert fmaps.ndim == 4 and fmaps.shape[0] == 2
     _, C, H, W = fmaps.shape
     device = fmaps.device
@@ -107,6 +88,40 @@ def compute_dense_flow(
 
     src_xy = torch.stack([x1_idx[kept], y1_idx[kept]], dim=1).float().cpu().numpy()
     dst_xy = torch.stack([x2_idx[j_dst], y2_idx[j_dst]], dim=1).float().cpu().numpy()
+
+    return src_xy, dst_xy
+
+
+def compute_dense_flow(
+    fmaps: torch.Tensor,
+    masks: torch.Tensor,
+    keypoints: torch.Tensor = None,
+    ratio_thresh: float = 0.9,
+    matmul_chunk: int = 4096,
+    batched_affine: bool = False,
+    *,
+    matches: tuple[np.ndarray, np.ndarray] | None = None,
+) -> torch.Tensor:
+    """Compute dense displacement field (img1 → img2) via mutual
+    matching + Delaunay piecewise-affine interpolation.
+
+    Args:
+        fmaps:  [2, C, H, W] feature maps for the image pair.
+        masks:  [2, H, W] bool masks on the feature-map grid.
+        keypoints: [2, K, 2] (x, y) in feature-map coords (optional hard constraints).
+        ratio_thresh: Lowe ratio test threshold.
+        matmul_chunk: chunk size for streaming dot-products.
+        matches: optional image-only correspondences for these exact features and masks.
+
+    Returns:
+        flow: [H, W, 2] float32 displacement in feature-map pixels; zeros outside mask.
+    """
+    _, _, H, W = fmaps.shape
+    device = fmaps.device
+    m1, m2 = masks.to(device=device, dtype=torch.bool)
+    if matches is None:
+        matches = image_matches(fmaps, masks, ratio_thresh, matmul_chunk)
+    src_xy, dst_xy = matches
 
     # Add keypoints as hard constraints
     if keypoints is not None and keypoints.numel() >= 6:

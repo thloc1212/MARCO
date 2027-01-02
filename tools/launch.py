@@ -2,11 +2,11 @@
 
 import fcntl
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 def acquire(lock):
@@ -78,11 +78,8 @@ def follow(command, log, *, tail_only=False):
 
 if __name__ == "__main__":
     action, ds, name = sys.argv[1:]
-    if (
-        ds != "spair"
-        or name not in ("e0-e4-01", "fields-paired-02", "anchor-quality-01")
-        or action not in ("tail", "all")
-    ):
+    runs = ("e0-e4-01", "fields-paired-02", "anchor-quality-01", "anchor-repair-01")
+    if ds != "spair" or name not in runs or action not in ("tail", "all"):
         raise SystemExit(2)
     log = Path(os.environ["SC_HOME"]) / "logs" / ds / (name + ".log")
     if action == "all":

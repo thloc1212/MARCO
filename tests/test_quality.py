@@ -9,6 +9,7 @@ import torch
 from test_paired import make
 
 from tools import anchor_quality as aq
+from tools import anchor_repair as repair
 from tools import field_state, storage
 from tools import train_fields as train
 from tools.field_data import normalize
@@ -186,6 +187,19 @@ class QualityTests(unittest.TestCase):
             comparison(a, {ids[0]: b[ids[0]]})
 
     def test_joint_optimizer_and_exact_resume(self):
+        self.check_resume("anchor-quality-01")
+
+    def test_repair_optimizer_and_exact_resume(self):
+        self.check_resume(repair.RUN_ID)
+
+    def check_resume(self, run_id):
+        def mine(*args, **kwargs):
+            bank = identity(24)
+            if kwargs.get("return_accepted"):
+                src = bank[1].nonzero().flip(1)
+                return "ok", (bank, torch.stack((src, src)))
+            return "ok", bank
+
         def reader(scales):
             scales[0, 1] = (1, 1)
             return [1, 2, 3], [self.pair] * 12
@@ -206,7 +220,9 @@ class QualityTests(unittest.TestCase):
                 "precache",
                 side_effect=lambda m, *a: (self.rgb, m.prefix(normalize(self.rgb))),
             ),
-            patch.object(aq, "mine", return_value=("ok", identity(24))),
+            patch.object(aq, "mine", side_effect=mine),
+            patch.object(repair, "mine", side_effect=mine),
+            patch.object(aq, "WARMUP", 1),
             patch.object(train, "validate", val),
             patch.object(field_state.Backups, "submit") as upload,
         ):
@@ -220,7 +236,7 @@ class QualityTests(unittest.TestCase):
                 best, _ = train.fit(
                     m,
                     torch.device("cpu"),
-                    {"git": "test", "bf16": False, "fit_epochs": 2},
+                    {"git": "test", "bf16": False, "fit_epochs": 2, "run": run_id},
                     1,
                     folder,
                 )
@@ -256,6 +272,9 @@ class QualityTests(unittest.TestCase):
             self.assertGreater(len(two["teacher"]["replay"]), 0)
             self.assertIn("ema", two["best"])
             self.assertEqual(len(two["history"]), 2)
+            if run_id == repair.RUN_ID:
+                probes = two["history"][-1]["train"]["probe"]
+                self.assertGreater(probes["eligible_after_warmup"], 0)
 
     def test_within_pair_excludes_wrong_and_missing_proposals(self):
         one = {

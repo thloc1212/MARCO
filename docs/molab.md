@@ -1,10 +1,10 @@
 # MARCO and DIY-SC on SPair
 
-The current one-stage reliability experiment is [anchor-quality-01](anchor-quality.md). Its launcher runs MARCO and the quality head in a single fit.
+The current one-stage experiment is [anchor-repair-01](anchor-repair.md). It keeps the original MARCO supervision budget and learns which matches to exchange. [anchor-quality-01](anchor-quality.md) describes the earlier ranking experiment.
 
 For one-stage field training and the matched MARCO control, see [fields-paired-02](paired.md). The E0–E4 instructions below describe the earlier audit at commit `7d74951dd64cd52a4b2b2225396a8e52c692ea6e`.
 
-This branch runs a diagnostic evaluation on one CUDA GPU. It does not train a model. See [MARCO](https://github.com/visinf/MARCO), [DINOv2](https://github.com/facebookresearch/dinov2), and [DIY-SC](https://github.com/odunkel/DIY-SC-torchhub).
+The E0–E4 audit runs a diagnostic evaluation on one CUDA GPU. See [MARCO](https://github.com/visinf/MARCO), [DINOv2](https://github.com/facebookresearch/dinov2), and [DIY-SC](https://github.com/odunkel/DIY-SC-torchhub).
 
 ## Run
 

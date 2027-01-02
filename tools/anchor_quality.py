@@ -186,21 +186,7 @@ class QualityTeacher(OnlineTeacher):
         logits = head(feats).flatten()
         # Make every decision before looking at any held-out target.
         idx, weights = choose(feats[:n], logits[:n], step)
-        ok = valid[n:]
-        hit = labels(points[:, n:], hidden[1], scales[1])[ok]
-        probes = feats[n:][ok]
-        p = logits[n:][ok].sigmoid()
-        self.replay = torch.cat(
-            [self.replay, torch.cat([probes, hit[:, None]], dim=1)]
-        )[-REPLAY:]
-        self.counts[1:5] += torch.stack(
-            [
-                ok.sum().float(),
-                hit.sum(),
-                ((p - hit) ** 2).sum(),
-                ((probes[:, 4] - hit) ** 2).sum(),
-            ]
-        )
+        self.observe(points[:, n:], feats[n:], logits[n:], valid[n:], hidden, scales)
         if n < 100:
             return None
         far = feats[:, 0] > 0.10
@@ -213,6 +199,23 @@ class QualityTeacher(OnlineTeacher):
             ]
         )
         return points[:, idx], weights
+
+    @torch.no_grad()
+    def observe(self, points, feats, logits, ok, hidden, scales):
+        hit = labels(points, hidden[1], scales[1])[ok]
+        probes = feats[ok]
+        p = logits[ok].sigmoid()
+        self.replay = torch.cat(
+            [self.replay, torch.cat([probes, hit[:, None]], dim=1)]
+        )[-REPLAY:]
+        self.counts[1:5] += torch.stack(
+            [
+                ok.sum().float(),
+                hit.sum(),
+                ((p - hit) ** 2).sum(),
+                ((probes[:, 4] - hit) ** 2).sum(),
+            ]
+        )
 
     def metrics(self):
         hidden, n, correct, brier, hard, total, recovered, far, far_mass = (

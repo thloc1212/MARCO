@@ -1,21 +1,42 @@
 """E3. Probe the released MARCO flow miner on validation with withheld landmarks."""
 
 from hashlib import sha256
-from PIL import Image
+
 import numpy as np
-from scipy.spatial import QhullError
 import torch
 import torch.nn.functional as F
+from PIL import Image
+from scipy.spatial import QhullError
 
-from .experiment import coords, side_len, SP, records, MINING_SIZE
 from util import flow
 from util.geometry import scale_keypoints_to_featmap
 
+from .experiment import MINING_SIZE, SP, coords, records, side_len
+
 # VOC mask indices as in datasets/spair.py, including the two classes absent in SPair.
-VOC = (
-    "background aeroplane bicycle bird boat bottle bus car cat chair cow diningtable "
-    "dog horse motorbike person pottedplant sheep sofa train tvmonitor"
-).split()
+VOC = [
+    "background",
+    "aeroplane",
+    "bicycle",
+    "bird",
+    "boat",
+    "bottle",
+    "bus",
+    "car",
+    "cat",
+    "chair",
+    "cow",
+    "diningtable",
+    "dog",
+    "horse",
+    "motorbike",
+    "person",
+    "pottedplant",
+    "sheep",
+    "sofa",
+    "train",
+    "tvmonitor",
+]
 
 
 def get_mask(row, side):
@@ -38,18 +59,33 @@ def partition(row):
     return sorted(rank[n:]), sorted(rank[:n])
 
 
-def mine(fmaps, masks, anchors, *, training=False, candidates=False):
+def feature_masks(fmaps, masks):
+    return F.interpolate(
+        masks[None].float(), fmaps.shape[-2:], mode="bilinear", align_corners=True
+    )[0].bool()
+
+
+def mine(
+    fmaps,
+    masks,
+    anchors,
+    *,
+    training=False,
+    candidates=False,
+    return_accepted=False,
+    matches=None,
+):
     """No hidden coordinates can enter this function, including as Delaunay constraints."""
     h, w = masks.shape[-2:]
     grid = fmaps.shape[-2:]
-    small = F.interpolate(
-        masks[None].float(), grid, mode="bilinear", align_corners=True
-    )[0].bool()
+    small = feature_masks(fmaps, masks)
     scaled = scale_keypoints_to_featmap(anchors, (h, w), grid).clone()
     if not small[0].any() or not small[1].any():
         return "empty_mask", None
     try:
-        dense = flow.compute_dense_flow(fmaps, small, keypoints=scaled, batched_affine=training)
+        dense = flow.compute_dense_flow(
+            fmaps, small, keypoints=scaled, batched_affine=training, matches=matches
+        )
     except QhullError:
         return "degenerate_geometry", None
     except ValueError as e:
@@ -64,7 +100,7 @@ def mine(fmaps, masks, anchors, *, training=False, candidates=False):
         return "insufficient_flow", None
     labels = flow.kmeans_bic(pixels, k_init=7, k_min=3)
     good = flow.filter_clusters_by_keypoints(dense, valid, labels, anchors)
-    if training and not candidates:
+    if training and not candidates and not return_accepted:
         return "ok", flow.collect_matches(dense, valid, labels, good, masks)
     before = flow.collect_matches(
         dense, valid, labels, torch.unique(labels).tolist(), masks
@@ -87,7 +123,9 @@ def mine(fmaps, masks, anchors, *, training=False, candidates=False):
     cy = (ay[:, None, None] + offsets[None, :, None]).clamp(0, h - 1)
     supported = grid_ids[cy, cx].unique()
     missing_anchor = ~torch.isin(grid_ids, supported)
-    return "ok", (target, keep, before.shape[1], after.shape[1], missing_anchor)
+    bank = (target, keep, before.shape[1], after.shape[1], missing_anchor)
+    # Keep the original cluster order for a seed-matched MARCO sample.
+    return "ok", (bank, after) if return_accepted else bank
 
 
 def probe(features, spec):

@@ -16,6 +16,8 @@ from util.losses import WarmupCosineSchedule
 from . import storage as store
 from .anchor_quality import LR as QUALITY_LR
 from .anchor_quality import QualityTeacher
+from .anchor_repair import RUN_ID as REPAIR_ID
+from .anchor_repair import RepairTeacher
 from .experiment import (
     SIZE,
     Features,
@@ -210,6 +212,10 @@ def train_epoch(model, opt, teacher, data, epoch, amp, *, planned=None):
             if quality:
                 report["quality_bce"] = float(bce_total) / max(1, bce_steps)
                 report["loss"] += report["quality_bce"]
+            if isinstance(teacher, RepairTeacher):
+                counts = teacher.metrics()
+                report["exchange_pct"] = counts["exchange_pct"]
+                report["changed_pairs"] = counts["changed_pairs"]
             if not all(map(math.isfinite, report.values())):
                 raise FloatingPointError("Non-finite losses")
             eta = (time.monotonic() - started) * (len(batches) - step) / step / 60
@@ -282,7 +288,10 @@ def fit(model, device, cfg, limit, folder):
     arm = folder.name
     opt = make_optimizer(model)
     quality = hasattr(model, "quality")
-    teacher = QualityTeacher(model) if quality else OnlineTeacher(model)
+    if cfg.get("run") == REPAIR_ID:
+        teacher = RepairTeacher(model)
+    else:
+        teacher = QualityTeacher(model) if quality else OnlineTeacher(model)
     epochs = cfg.get("fit_epochs", EPOCHS)
     history, best = resume(folder, model, opt, teacher, cfg["git"])
     if len(history) < epochs:

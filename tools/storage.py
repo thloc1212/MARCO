@@ -1,7 +1,5 @@
 """Pin downloads and back up only completed files. Never copy the working tree."""
 
-from hashlib import sha256
-from pathlib import Path
 import json
 import os
 import shutil
@@ -10,11 +8,18 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+from hashlib import sha256
+from pathlib import Path
 
 HOME = Path(os.environ.get("SC_HOME", "/marimo/marco"))
 ROOT = Path(__file__).resolve().parents[1]
 RUN_ID = os.environ.get("SC_RUN_ID", "e0-e4-01")
-if RUN_ID not in ("e0-e4-01", "fields-paired-02", "anchor-quality-01"):
+if RUN_ID not in (
+    "e0-e4-01",
+    "fields-paired-02",
+    "anchor-quality-01",
+    "anchor-repair-01",
+):
     raise ValueError("Unknown SPair experiment")
 RUN = HOME / "runs" / "spair" / RUN_ID
 LOG = HOME / "logs" / "spair" / (RUN_ID + ".log")
@@ -57,7 +62,7 @@ ASSETS = {
 }
 
 
-if RUN_ID in ("fields-paired-02", "anchor-quality-01"):
+if RUN_ID in ("fields-paired-02", "anchor-quality-01", "anchor-repair-01"):
     # Training starts from DINO only. Exclude every correspondence checkpoint.
     ASSETS = {
         k: v
@@ -153,7 +158,7 @@ def snapshot(final=False):
 
 def extract():
     # Only called after SHA verification. The output is private to this project.
-    train = RUN_ID in ("fields-paired-02", "anchor-quality-01")
+    train = RUN_ID in ("fields-paired-02", "anchor-quality-01", "anchor-repair-01")
     ready = DATA / ("extracted-train.json" if train else "extracted.json")
     if ready.exists() and json.loads(ready.read_text()) == {
         k: v[1] for k, v in ASSETS.items()
@@ -176,9 +181,8 @@ def extract():
         with zipfile.ZipFile(FILES / name) as z:
             for entry in z.namelist():
                 if entry.endswith("/") or not (
-                    entry.endswith(".py")
+                    entry.endswith((".py", "/0300_dino_spair/best.pth"))
                     or "PairAnnotation/test/" in entry
-                    or entry.endswith("/0300_dino_spair/best.pth")
                 ):
                     continue
                 z.extract(entry, DATA)
